@@ -364,3 +364,89 @@ async fn permanent_4xx_moves_message_to_dead_without_retry() {
     wake.notify_waiters();
     let _ = worker_task.await;
 }
+
+#[tokio::test]
+async fn network_error_strips_upstream_url_query_credentials() {
+    // 绑定临时端口后立即释放，确保连接被确定性拒绝并携带带密钥的 Query 参数。
+    let temp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = temp.local_addr().unwrap().port();
+    drop(temp);
+
+    let spool_dir = tempdir().unwrap();
+    let cfg = Arc::new(Config {
+        node: "test-node".into(),
+        smtp: SmtpConfig {
+            auth_required: false,
+            ..SmtpConfig::default()
+        },
+        spool: SpoolConfig {
+            dir: spool_dir.path().to_path_buf(),
+            scan_interval_secs: 1,
+            max_attempts: 1,
+            initial_backoff_secs: 1,
+            max_backoff_secs: 1,
+            workers: 1,
+        },
+        upstream: UpstreamConfig {
+            url: format!("http://127.0.0.1:{dead_port}/relay?token=super-secret-query-token"),
+            timeout_secs: 2,
+            headers: BTreeMap::new(),
+            success_json_field: None,
+            success_json_equals: None,
+        },
+        health: None,
+        accounts: Vec::new(),
+    });
+
+    let sp = spool::Spool::init(spool_dir.path()).await.unwrap();
+    sp.enqueue(
+        "test-node".into(),
+        None,
+        None,
+        "sender@example.com".into(),
+        vec!["rcpt@example.com".into()],
+        b"Subject: secret-check\r\n\r\nbody",
+    )
+    .await
+    .unwrap();
+
+    let wake = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_task = tokio::spawn(forwarder::run_workers(
+        cfg,
+        sp.clone(),
+        wake.clone(),
+        shutdown_rx,
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if sp.stats().await.unwrap().dead == 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut entries = tokio::fs::read_dir(spool_dir.path().join("dead"))
+        .await
+        .unwrap();
+    let mut checked = false;
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".meta.json"))
+        {
+            let content = tokio::fs::read_to_string(&p).await.unwrap();
+            assert!(!content.contains("super-secret-query-token"));
+            assert!(content.contains("request failed:"));
+            checked = true;
+        }
+    }
+    assert!(checked);
+
+    let _ = shutdown_tx.send(true);
+    wake.notify_waiters();
+    let _ = worker_task.await;
+}

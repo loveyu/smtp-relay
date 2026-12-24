@@ -1,6 +1,6 @@
 [package]
 name = "smtp-relay"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight async SMTP-to-HTTP relay with durable local file spooling"
 license = "MIT"

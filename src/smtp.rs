@@ -8,6 +8,7 @@ use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::config::{AuthenticatedRoute, Config};
@@ -33,7 +34,7 @@ impl SessionState {
     }
 }
 
-/// 启动 ESMTP 服务端监听，直至收到 shutdown 信号。
+/// 启动 ESMTP 服务端监听；收到 shutdown 后停止接收并等待在途连接完成落盘（最多 10 秒）。
 pub async fn serve(
     listener: TcpListener,
     cfg: Arc<Config>,
@@ -42,12 +43,15 @@ pub async fn serve(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let conn_limit = Arc::new(Semaphore::new(cfg.smtp.max_connections));
+    let mut active_conns: JoinSet<()> = JoinSet::new();
 
     loop {
+        while active_conns.try_join_next().is_some() {}
+
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    tracing::info!("SMTP server stopping accept loop");
+                    tracing::info!(active = active_conns.len(), "SMTP server stopping accept loop");
                     break;
                 }
             }
@@ -70,13 +74,27 @@ pub async fn serve(
                 let cfg = cfg.clone();
                 let spool = spool.clone();
                 let wake = wake_workers.clone();
-                tokio::spawn(async move {
+                active_conns.spawn(async move {
                     let _permit = permit;
                     if let Err(err) = handle_connection(stream, peer, cfg, spool, wake).await {
                         tracing::debug!(peer = %peer, error = %err, "SMTP session ended with error");
                     }
                 });
             }
+        }
+    }
+
+    if !active_conns.is_empty() {
+        let drain_result = timeout(Duration::from_secs(10), async {
+            while active_conns.join_next().await.is_some() {}
+        })
+        .await;
+        if drain_result.is_err() {
+            tracing::warn!(
+                remaining = active_conns.len(),
+                "timed out draining active SMTP connections, aborting remaining"
+            );
+            active_conns.abort_all();
         }
     }
 

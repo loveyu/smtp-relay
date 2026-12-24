@@ -2,12 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
 use tokio::sync::{watch, Notify};
 
 use crate::config::Config;
-use crate::spool::{now_unix_secs, QueuedMessage, Spool};
+use crate::spool::{now_unix_secs, ClaimedMessage, Spool};
 
 /// 转发到上游 HTTP 接口的标准 JSON 载荷。
 #[derive(Debug, Serialize)]
@@ -18,7 +20,7 @@ struct RelayPayload<'a> {
     auth_user: Option<&'a str>,
     mail_from: &'a str,
     rcpt_to: &'a [String],
-    raw_base64: &'a str,
+    raw_base64: String,
     received_at: u64,
     attempt: u32,
 }
@@ -77,82 +79,82 @@ async fn worker_loop(
         }
 
         match spool.claim_next_due().await {
-            Ok(Some((sending_path, mut msg))) => {
-                msg.attempts += 1;
-                let outcome = deliver_once(&client, &cfg, &msg).await;
+            Ok(Some(mut claimed)) => {
+                claimed.meta.attempts += 1;
+                let outcome = deliver_once(&client, &cfg, &claimed).await;
                 match outcome {
                     DeliveryOutcome::Delivered => {
                         tracing::info!(
                             worker_id,
-                            message_id = %msg.message_id,
-                            route = ?msg.route,
-                            attempts = msg.attempts,
+                            message_id = %claimed.meta.message_id,
+                            route = ?claimed.meta.route,
+                            attempts = claimed.meta.attempts,
                             "relayed message to upstream"
                         );
-                        if let Err(err) = spool.mark_done(&sending_path).await {
+                        if let Err(err) = spool.mark_done(&claimed).await {
                             tracing::error!(
                                 worker_id,
-                                message_id = %msg.message_id,
+                                message_id = %claimed.meta.message_id,
                                 error = %err,
                                 "failed to delete delivered spool file"
                             );
                         }
                     }
                     DeliveryOutcome::PermanentError(reason) => {
-                        msg.last_error = Some(reason.clone());
+                        claimed.meta.last_error = Some(reason.clone());
                         tracing::error!(
                             worker_id,
-                            message_id = %msg.message_id,
-                            attempts = msg.attempts,
+                            message_id = %claimed.meta.message_id,
+                            attempts = claimed.meta.attempts,
                             error = %reason,
                             "permanent delivery failure, moving to dead spool"
                         );
-                        if let Err(err) = spool.move_to_dead(&sending_path, &msg).await {
+                        if let Err(err) = spool.move_to_dead(&claimed).await {
                             tracing::error!(
                                 worker_id,
-                                message_id = %msg.message_id,
+                                message_id = %claimed.meta.message_id,
                                 error = %err,
                                 "failed to move message to dead spool"
                             );
                         }
                     }
                     DeliveryOutcome::RetryableError(reason) => {
-                        msg.last_error = Some(reason.clone());
-                        if msg.attempts >= cfg.spool.max_attempts {
+                        claimed.meta.last_error = Some(reason.clone());
+                        if claimed.meta.attempts >= cfg.spool.max_attempts {
                             tracing::error!(
                                 worker_id,
-                                message_id = %msg.message_id,
-                                attempts = msg.attempts,
+                                message_id = %claimed.meta.message_id,
+                                attempts = claimed.meta.attempts,
                                 error = %reason,
                                 "max delivery attempts reached, moving to dead spool"
                             );
-                            if let Err(err) = spool.move_to_dead(&sending_path, &msg).await {
+                            if let Err(err) = spool.move_to_dead(&claimed).await {
                                 tracing::error!(
                                     worker_id,
-                                    message_id = %msg.message_id,
+                                    message_id = %claimed.meta.message_id,
                                     error = %err,
                                     "failed to move exhausted message to dead spool"
                                 );
                             }
                         } else {
                             let delay = compute_backoff_secs(
-                                msg.attempts,
+                                claimed.meta.attempts,
                                 cfg.spool.initial_backoff_secs,
                                 cfg.spool.max_backoff_secs,
                             );
-                            msg.next_attempt_at = now_unix_secs().saturating_add(delay);
+                            claimed.meta.next_attempt_at = now_unix_secs().saturating_add(delay);
                             tracing::warn!(
                                 worker_id,
-                                message_id = %msg.message_id,
-                                attempts = msg.attempts,
+                                message_id = %claimed.meta.message_id,
+                                attempts = claimed.meta.attempts,
                                 retry_in_secs = delay,
                                 error = %reason,
                                 "temporary delivery failure, scheduled retry"
                             );
-                            if let Err(err) = spool.requeue(&sending_path, &msg).await {
+                            if let Err(err) = spool.requeue(&claimed).await {
                                 tracing::error!(
                                     worker_id,
-                                    message_id = %msg.message_id,
+                                    message_id = %claimed.meta.message_id,
                                     error = %err,
                                     "failed to requeue message"
                                 );
@@ -184,8 +186,9 @@ async fn worker_loop(
 async fn deliver_once(
     client: &reqwest::Client,
     cfg: &Config,
-    msg: &QueuedMessage,
+    claimed: &ClaimedMessage,
 ) -> DeliveryOutcome {
+    let msg = &claimed.meta;
     let (url, raw_headers) = cfg.resolve_upstream(msg.auth_user.as_deref());
     let mut header_map = HeaderMap::new();
     for (k, v) in raw_headers {
@@ -210,7 +213,7 @@ async fn deliver_once(
         auth_user: msg.auth_user.as_deref(),
         mail_from: &msg.mail_from,
         rcpt_to: &msg.rcpt_to,
-        raw_base64: &msg.raw_base64,
+        raw_base64: BASE64.encode(&claimed.raw_bytes),
         received_at: msg.received_at,
         attempt: msg.attempts,
     };
@@ -223,7 +226,13 @@ async fn deliver_once(
         .await
     {
         Ok(resp) => resp,
-        Err(err) => return DeliveryOutcome::RetryableError(format!("request failed: {err}")),
+        // 剥离 URL 防止上游 URL Query 中携带的 token/secret 落入日志或磁盘 spool。
+        Err(err) => {
+            return DeliveryOutcome::RetryableError(format!(
+                "request failed: {}",
+                err.without_url()
+            ));
+        }
     };
 
     let status = response.status();
