@@ -1,0 +1,7 @@
+/target
+/config.yaml
+/config.yml
+/spool
+*.local.yaml
+*.local.yml
+.DS_Store

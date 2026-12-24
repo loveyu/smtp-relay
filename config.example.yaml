@@ -1,0 +1,64 @@
+# Logical node name included in every forwarded HTTP payload.
+node: "edge-01"
+
+smtp:
+  # Bind to loopback by default to prevent accidental open relay exposure.
+  listen_addr: "127.0.0.1:1025"
+  # Hostname advertised in the SMTP 220 greeting and EHLO response.
+  hostname: "smtp-relay.local"
+  # Require SMTP AUTH (PLAIN or LOGIN) before MAIL FROM.
+  auth_required: true
+  # Maximum raw MIME message size in bytes (default: 10 MiB).
+  max_message_bytes: 10485760
+  # Maximum recipients per SMTP transaction.
+  max_recipients: 100
+  # Maximum concurrent SMTP client connections.
+  max_connections: 64
+  # Per-command read/write timeout in seconds.
+  io_timeout_secs: 30
+
+spool:
+  # Directory holding pending/, sending/, and dead/ spool files.
+  dir: "./spool"
+  # Scan interval in seconds for retrying deferred messages.
+  scan_interval_secs: 5
+  # Maximum delivery attempts before moving a message to dead/.
+  max_attempts: 10
+  # Initial backoff delay in seconds (doubles on each retry up to max_backoff_secs).
+  initial_backoff_secs: 5
+  max_backoff_secs: 1800
+  # Number of concurrent background forwarding workers.
+  workers: 2
+
+upstream:
+  # Default upstream HTTP endpoint that accepts relayed emails as JSON POST.
+  url: "https://api.example.com/api/notify/email/relay"
+  # HTTP request timeout in seconds.
+  timeout_secs: 15
+  # Optional JSON field assertion on 2xx responses (e.g. require {"code": 0}).
+  # Omit both fields to treat any HTTP 2xx status as success.
+  success_json_field: "code"
+  success_json_equals: 0
+  # Optional custom HTTP headers sent with every upstream request.
+  # Secrets can also be injected via SMTP_RELAY_UPSTREAM_HEADER_X_AUTH_TOKEN.
+  headers:
+    x-auth-token: "replace-with-your-secret-token"
+
+# Optional lightweight HTTP health endpoint (omit or leave empty to disable).
+health:
+  listen_addr: "127.0.0.1:1026"
+
+# Local SMTP AUTH accounts. Each account maps to a route name in the forwarded payload.
+# You can optionally override upstream_url and upstream_headers per account.
+accounts:
+  - username: "app-notifications"
+    password: "replace-with-strong-password"
+    route: "app-notifications"
+
+  - username: "monitoring"
+    password: "replace-with-another-password"
+    route: "monitoring"
+    # Optional per-account upstream override:
+    # upstream_url: "https://alerts.example.com/relay"
+    # upstream_headers:
+    #   Authorization: "Bearer override-token"
